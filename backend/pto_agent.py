@@ -12,6 +12,7 @@ from datetime import date
 from pathlib import Path
 from typing import TypedDict, Annotated
 
+from dotenv import load_dotenv
 from langchain_anthropic import ChatAnthropic
 from langchain_core.tools import tool
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
@@ -22,7 +23,10 @@ from chromadb.utils import embedding_functions
 
 
 # ---------- Setup ----------
+load_dotenv(dotenv_path=".env")  # loads .env if present, so you can put ANTHROPIC_API_KEY there instead of your shell
+
 assert os.environ.get("ANTHROPIC_API_KEY"), "Set ANTHROPIC_API_KEY in your shell first."
+
 
 DATA_DIR = Path(__file__).parent
 with open(DATA_DIR / "employees.json") as f:
