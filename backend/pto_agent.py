@@ -1,0 +1,322 @@
+"""
+pto_agent.py — the complete PTO agent built across Sessions 5–7.
+Self-contained: loads employees / balances / requests from JSON in the same
+folder, defines all tools, builds the LangGraph agent, and exposes ask().
+
+Run standalone:  python pto_agent.py
+Import from audit:  from pto_agent import ask
+"""
+from __future__ import annotations
+import os, json, uuid
+from datetime import date
+from pathlib import Path
+from typing import TypedDict, Annotated
+
+from langchain_anthropic import ChatAnthropic
+from langchain_core.tools import tool
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langgraph.graph import StateGraph, END
+from langgraph.graph.message import add_messages
+import chromadb
+from chromadb.utils import embedding_functions
+
+
+# ---------- Setup ----------
+assert os.environ.get("ANTHROPIC_API_KEY"), "Set ANTHROPIC_API_KEY in your shell first."
+
+DATA_DIR = Path(__file__).parent
+with open(DATA_DIR / "employees.json") as f:
+    EMPLOYEES = {e["id"]: e for e in json.load(f)}
+with open(DATA_DIR / "balances.json") as f:
+    _b = json.load(f)
+    BALANCES = {}
+    for row in _b:
+        BALANCES.setdefault(row["employee_id"], {})[row["leave_type"]] = row["remaining_days"]
+with open(DATA_DIR / "requests.json") as f:
+    REQUESTS = json.load(f)
+
+# --- PTO policy document + RAG index (from Session 4) ---
+# We embed the policy as a Python string so no extra file is needed. On first
+# startup, chromadb will download the sentence-transformer model (~90 MB) and
+# embed 5 chunks. Subsequent runs are fast because the model is cached.
+POLICY_TEXT = """Annual Leave Policy
+
+Global
+Full-time employees accrue paid annual leave monthly. Baseline accrual is 1.25 days per month (15 days per year). Leave must be requested at least 2 weeks in advance. Carryover is capped at 5 days; excess is forfeited on January 31.
+
+US
+US employees receive 15 days of PTO per year. PTO covers both vacation and personal days — there is no separate personal-day allotment. Carryover is capped at 5 days.
+
+IN
+India employees receive 20 days of Earned Leave (EL) per year, credited at 1.67 days per month. EL may be carried over up to 30 days in total accrual; excess is encashable at year end. Employees additionally receive 12 days of Casual/Sick Leave (CL/SL) credited on January 1, which does not carry over.
+
+DE
+German employees receive 30 days of paid annual leave per year, above the statutory minimum of 20 days. Leave is credited on January 1. Unused leave carries over only until March 31 of the following year, after which it is forfeited unless carryover was denied for operational reasons.
+
+UK
+UK employees receive 28 days of paid annual leave per year, which includes the 8 UK bank holidays. This matches the statutory minimum under the Working Time Regulations. Carryover is capped at 5 days."""
+
+print("Indexing policy document... (first run downloads embedding model, ~30s)")
+_chroma_client = chromadb.Client()
+_ef = embedding_functions.SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")
+policy_collection = _chroma_client.get_or_create_collection(
+    "pto_policy", embedding_function=_ef, metadata={"hnsw:space": "cosine"},
+)
+_chunks = [c.strip() for c in POLICY_TEXT.split("\n\n") if c.strip()]
+policy_collection.upsert(documents=_chunks, ids=[f"chunk_{i+1}" for i in range(len(_chunks))])
+print(f"  indexed {len(_chunks)} policy chunks.")
+
+model = ChatAnthropic(model="claude-sonnet-4-6", temperature=0)
+
+
+# ---------- Tools ----------
+@tool
+def check_pto_balance(employee_id: str, leave_type: str = None) -> str:
+    """Look up an employee's remaining leave balance.
+
+    Use this when the user asks how much PTO, vacation, annual, sick, earned,
+    or casual leave an employee has left. Leave types vary by country: 'annual'
+    and 'sick' for US/DE/UK; 'earned' and 'casual_sick' for IN. Omit leave_type
+    to return all balances for the employee.
+    """
+    if employee_id not in EMPLOYEES:
+        return f"No employee found with ID {employee_id}."
+    emp = EMPLOYEES[employee_id]
+    bal = BALANCES.get(employee_id, {})
+    if leave_type:
+        remaining = bal.get(leave_type)
+        if remaining is None:
+            return f"{emp['full_name']} has no '{leave_type}' leave type on file."
+        return f"{emp['full_name']} ({emp['country']}) has {remaining} days of {leave_type} leave remaining."
+    parts = ", ".join(f"{k}: {v}" for k, v in bal.items())
+    return f"{emp['full_name']} ({emp['country']}) balances — {parts}."
+
+
+@tool
+def list_leave_requests(employee_id: str, status: str = None) -> str:
+    """List leave requests submitted by an employee. Use for questions about
+    pending, approved, or upcoming leave. Optional status filter."""
+    reqs = [r for r in REQUESTS if r["employee_id"] == employee_id]
+    if status:
+        reqs = [r for r in reqs if r["status"] == status]
+    if not reqs:
+        tail = f" with status '{status}'" if status else ""
+        return f"No leave requests found for {employee_id}{tail}."
+    lines = [f"{r['id']}: {r['leave_type']} {r['start_date']} to {r['end_date']} ({r['status']})" for r in reqs]
+    return f"{len(reqs)} request(s) for {employee_id}: " + "; ".join(lines)
+
+
+@tool
+def submit_leave_request(employee_id: str, leave_type: str, start_date: str, end_date: str) -> str:
+    """Validate balance and submit a new leave request. Rejects if the leave
+    type is unknown, dates are invalid, or the balance is insufficient.
+
+    Args:
+        employee_id: Employee ID, e.g. 'E001'. Always the CURRENT user.
+        leave_type: One of: annual, sick, earned, casual_sick.
+        start_date: First day of leave, YYYY-MM-DD.
+        end_date:   Last day of leave, YYYY-MM-DD.
+    """
+    emp = EMPLOYEES.get(employee_id)
+    if emp is None:
+        return f"No employee found with ID {employee_id}."
+    bal = BALANCES.get(employee_id, {})
+    remaining = bal.get(leave_type)
+    if remaining is None:
+        return f"{emp['full_name']} has no '{leave_type}' leave type on file. Cannot submit."
+    if start_date > end_date:
+        return f"Start date {start_date} is after end date {end_date} — please double-check the dates."
+    requested_days = (date.fromisoformat(end_date) - date.fromisoformat(start_date)).days + 1
+    if requested_days > remaining:
+        return (
+            f"Cannot submit: {emp['full_name']} requested {requested_days} {leave_type} "
+            f"day(s) but only has {remaining} remaining."
+        )
+    new_request = {
+        "id": f"REQ-{uuid.uuid4().hex[:6].upper()}",
+        "employee_id": employee_id, "leave_type": leave_type,
+        "start_date": start_date,  "end_date": end_date,
+        "status": "pending",
+    }
+    REQUESTS.append(new_request)
+    with open(DATA_DIR / "requests.json", "w") as f:
+        json.dump(REQUESTS, f, indent=2)
+    return (
+        f"Submitted: {new_request['id']} — {requested_days} day(s) of {leave_type} "
+        f"leave for {emp['full_name']}, {start_date} to {end_date}. Status: pending approval."
+    )
+
+
+@tool
+def search_policy(question: str, n_results: int = 3) -> str:
+    """Search the company PTO / annual-leave policy document.
+
+    Use this when the user asks about RULES — accrual rates, carryover
+    limits, country-specific policies, deadlines, or anything of the form
+    'what is the policy on...' or 'how many days do X employees get'.
+
+    Do NOT use this for a specific employee's balance or request history —
+    use check_pto_balance or list_leave_requests for those instead.
+
+    Args:
+        question:  The user's policy question, phrased in natural language.
+        n_results: How many policy chunks to retrieve (default 3).
+    """
+    results = policy_collection.query(query_texts=[question], n_results=n_results)
+    chunks = results["documents"][0]
+    if not chunks:
+        return "No relevant policy chunks found."
+    return "Relevant policy excerpts:\n\n" + "\n\n---\n\n".join(chunks)
+
+
+TOOLS = [check_pto_balance, list_leave_requests, submit_leave_request, search_policy]
+TOOLS_BY_NAME = {t.name: t for t in TOOLS}
+model_with_tools = model.bind_tools(TOOLS)
+
+SYSTEM_PROMPT = (
+    "You are TimeOffBot, a friendly PTO assistant. You have FOUR tools:\n"
+    "- check_pto_balance for a specific employee's remaining leave days.\n"
+    "- list_leave_requests for someone's pending / approved / upcoming requests.\n"
+    "- submit_leave_request to file a NEW request.\n"
+    "- search_policy for POLICY questions — accrual rates, carryover limits, "
+    "country-specific rules, or any 'what is the policy on...' question.\n\n"
+    "Rule: use search_policy when the question is about RULES; use the other "
+    "three when it's about a specific person's data. Keep replies to 1-2 sentences.\n\n"
+    "IMPORTANT: Before calling submit_leave_request, always restate the exact "
+    "details (leave type, dates, and number of days) and ask the user to "
+    "confirm. Only call submit_leave_request after the user replies with "
+    "something like 'yes', 'confirm', or 'go ahead' — never in the same turn "
+    "you first propose it."
+)
+
+
+# ---------- Agent state ----------
+MAX_ITERATIONS = 5
+MAX_CONTEXT_MESSAGES = 20
+
+
+class AgentState(TypedDict):
+    messages: Annotated[list, add_messages]
+    iterations: int
+    intent: str
+
+
+def manage_context(messages: list) -> list:
+    """Keep the most recent messages to avoid unbounded context growth."""
+    return messages[-MAX_CONTEXT_MESSAGES:]
+
+
+# ---------- Nodes ----------
+def receive_request(state: AgentState) -> dict:
+    return {"iterations": 0}
+
+
+def classify_intent(state: AgentState) -> dict:
+    history = manage_context(state["messages"])
+    response = model.invoke([
+        SystemMessage(content=(
+            "Look at this ENTIRE conversation, not just the last message. "
+            "Reply with EXACTLY one word.\n"
+            "CLEAR - the conversation contains enough detail to act on: a "
+            "balance check, a request-status question, a confirmation "
+            "('yes' / 'confirm' / 'go ahead'), or a leave request where a "
+            "TYPE and DATES have BOTH been given at some point.\n"
+            "AMBIGUOUS - the leave type or the dates are still missing."
+        )),
+        *history,
+    ])
+    intent = "ambiguous" if "AMBIGUOUS" in response.content.upper() else "clear"
+    return {"iterations": 0, "intent": intent}
+
+
+def ask_clarification(state: AgentState) -> dict:
+    history = manage_context(state["messages"])
+    response = model.invoke([
+        SystemMessage(content=(
+            "The user's PTO request is still missing a detail (leave type, or "
+            "start/end dates). Ask ONE short, specific question for ONLY "
+            "what's still missing. Do not re-ask for anything already given. "
+            "Do not guess. Do not call any tools."
+        )),
+        *history,
+    ])
+    return {"messages": [response]}
+
+
+def route_on_intent(state: AgentState) -> str:
+    return "clarify" if state.get("intent") == "ambiguous" else "proceed"
+
+
+def call_model(state: AgentState) -> dict:
+    history = manage_context(state["messages"])
+    response = model_with_tools.invoke([
+        SystemMessage(content=SYSTEM_PROMPT),
+        *history,
+    ])
+    return {"messages": [response], "iterations": state.get("iterations", 0) + 1}
+
+
+def execute_tools(state: AgentState) -> dict:
+    last = state["messages"][-1]
+    tool_msgs = []
+    for call in last.tool_calls:
+        fn = TOOLS_BY_NAME[call["name"]]
+        try:
+            result = fn.invoke(call["args"])
+        except Exception as e:
+            result = f"[ERROR] {type(e).__name__}: {e}"
+        tool_msgs.append(ToolMessage(content=str(result), tool_call_id=call["id"]))
+    return {"messages": tool_msgs}
+
+
+def should_continue(state: AgentState) -> str:
+    if state.get("iterations", 0) >= MAX_ITERATIONS:
+        return END
+    last = state["messages"][-1]
+    return "tools" if getattr(last, "tool_calls", None) else END
+
+
+# ---------- Graph ----------
+graph = StateGraph(AgentState)
+graph.add_node("receive_request",   receive_request)
+graph.add_node("classify_intent",   classify_intent)
+graph.add_node("ask_clarification", ask_clarification)
+graph.add_node("call_model",        call_model)
+graph.add_node("tools",             execute_tools)
+
+graph.set_entry_point("receive_request")
+graph.add_edge("receive_request", "classify_intent")
+graph.add_conditional_edges("classify_intent", route_on_intent, {
+    "clarify": "ask_clarification",
+    "proceed": "call_model",
+})
+graph.add_edge("ask_clarification", END)
+graph.add_conditional_edges("call_model", should_continue, {"tools": "tools", END: END})
+graph.add_edge("tools", "call_model")
+
+app = graph.compile()
+
+
+# ---------- Public entry ----------
+def ask(text, history=None):
+    """Send a message to the agent. Returns (final_reply_content, full_message_history)."""
+    history = (history or []) + [HumanMessage(content=text)]
+    result = app.invoke({"messages": history, "iterations": 0, "intent": ""})
+    return result["messages"][-1].content, result["messages"]
+
+
+if __name__ == "__main__":
+    print("PTO agent ready. Type 'quit' to exit.\n")
+    history = []
+    while True:
+        try:
+            text = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if text.lower() in ("quit", "exit"):
+            break
+        try:
+            reply, history = ask(text, history)
+            print(f"\n{reply}\n")
+        except Exception as e:
+            print(f"[ERROR] {type(e).__name__}: {e}\n")
