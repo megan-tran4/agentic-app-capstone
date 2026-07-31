@@ -1,14 +1,12 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef } from 'react';
+import ReactMarkdown from 'react-markdown';
 import './App.css'
 
 function App() {
   const [] = useState(0)
 
   // 1. Manage message log history
-  const [messages, setMessages] = useState([
-    { id: 1, text: "Hey! How can I help you today?", sender: "bot", time: "10:00 AM" },
-    { id: 2, text: "I am trying to build a chat UI in React.", sender: "user", time: "10:01 AM" }
-  ]);
+  const [messages, setMessages] = useState([{id: 0, text: "Hello! How can I assist you today?", sender: "bot", time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}]);
   
   // 2. Track user text input
   const [inputText, setInputText] = useState("");
@@ -37,6 +35,7 @@ function App() {
       time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     };
     
+
     setMessages((prev) => [...prev, newMsg]);
     setInputText(""); // Clear text bar
 
@@ -48,7 +47,7 @@ function App() {
       headers: {
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({ user_message: inputText })
+      body: JSON.stringify({ user_message: inputText, session_id: "default_thread" })
     })
     .then(response => response.json())
     .then(data => {
@@ -69,7 +68,7 @@ function App() {
       {/* Header element */}
       <header className="chat-header">
       <div className="chat-header">
-        <h3>Live Support</h3>
+        <h3>PTO Agent</h3>
       </div>
       </header>
 
@@ -78,7 +77,7 @@ function App() {
         {messages.map((msg) => (
           <div key={msg.id} className={`message-row ${msg.sender === 'user' ? 'own' : 'incoming'}`}>
             <div className="message-bubble">
-              <p className="message-text">{msg.text}</p>
+              <p className="message-text"><ReactMarkdown>{msg.text}</ReactMarkdown></p>
               <span className="message-time">{msg.time}</span>
             </div>
           </div>

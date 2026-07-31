@@ -10,7 +10,7 @@ from __future__ import annotations
 import os, json, uuid
 from datetime import date
 from pathlib import Path
-from typing import TypedDict, Annotated
+from typing import TypedDict, Annotated, Optional
 
 from dotenv import load_dotenv
 from langchain_anthropic import ChatAnthropic
@@ -20,7 +20,8 @@ from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 import chromadb
 from chromadb.utils import embedding_functions
-
+from pydantic import Field, BaseModel
+from datetime import datetime
 
 # ---------- Setup ----------
 load_dotenv(dotenv_path=".env")  # loads .env if present, so you can put ANTHROPIC_API_KEY there instead of your shell
@@ -29,20 +30,34 @@ assert os.environ.get("ANTHROPIC_API_KEY"), "Set ANTHROPIC_API_KEY in your shell
 
 
 DATA_DIR = Path(__file__).parent
-with open(DATA_DIR / "employees.json") as f:
+with open(DATA_DIR / "data/employees.json") as f:
     EMPLOYEES = {e["id"]: e for e in json.load(f)}
-with open(DATA_DIR / "balances.json") as f:
+with open(DATA_DIR / "data/balances.json") as f:
     _b = json.load(f)
     BALANCES = {}
     for row in _b:
         BALANCES.setdefault(row["employee_id"], {})[row["leave_type"]] = row["remaining_days"]
-with open(DATA_DIR / "requests.json") as f:
+with open(DATA_DIR / "data/requests.json") as f:
     REQUESTS = json.load(f)
 
 # --- PTO policy document + RAG index (from Session 4) ---
 # We embed the policy as a Python string so no extra file is needed. On first
 # startup, chromadb will download the sentence-transformer model (~90 MB) and
 # embed 5 chunks. Subsequent runs are fast because the model is cached.
+
+# retrieval (vector DB)
+chroma_client = chromadb.Client()
+
+ef = embedding_functions.SentenceTransformerEmbeddingFunction(
+    model_name="all-MiniLM-L6-v2"
+)
+
+policy_collection = chroma_client.get_or_create_collection(
+    "pto_policy", 
+    embedding_function=ef, 
+    metadata={"hnsw:space": "cosine"}
+)
+
 POLICY_TEXT = """Annual Leave Policy
 
 Global
@@ -61,14 +76,14 @@ UK
 UK employees receive 28 days of paid annual leave per year, which includes the 8 UK bank holidays. This matches the statutory minimum under the Working Time Regulations. Carryover is capped at 5 days."""
 
 print("Indexing policy document... (first run downloads embedding model, ~30s)")
-_chroma_client = chromadb.Client()
-_ef = embedding_functions.SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")
-policy_collection = _chroma_client.get_or_create_collection(
-    "pto_policy", embedding_function=_ef, metadata={"hnsw:space": "cosine"},
-)
-_chunks = [c.strip() for c in POLICY_TEXT.split("\n\n") if c.strip()]
-policy_collection.upsert(documents=_chunks, ids=[f"chunk_{i+1}" for i in range(len(_chunks))])
-print(f"  indexed {len(_chunks)} policy chunks.")
+
+
+annual_policy_text = open(DATA_DIR / "policies/annual-leave.md").read() 
+parental_policy_text = open(DATA_DIR / "policies/parental-leave.md").read()
+sick_policy_text = open(DATA_DIR / "policies/sick-leave.md").read()
+chunks = [c.strip() for c in (annual_policy_text + parental_policy_text + sick_policy_text).split("\n\n") if c.strip()]
+policy_collection.upsert(documents=chunks, ids=[f"chunk_{i+1}" for i in range(len(chunks))])
+print(f"  indexed {len(chunks)} policy chunks.")
 
 model = ChatAnthropic(model="claude-sonnet-4-6", temperature=0)
 
@@ -84,10 +99,12 @@ def check_pto_balance(employee_id: str, leave_type: str = None) -> str:
     to return all balances for the employee.
     """
     if employee_id not in EMPLOYEES:
+        print(f"check_pto_balance: unknown employee_id {employee_id}")
         return f"No employee found with ID {employee_id}."
     emp = EMPLOYEES[employee_id]
     bal = BALANCES.get(employee_id, {})
     if leave_type:
+        print(f"Checking balance for {employee_id} leave_type {leave_type}")
         remaining = bal.get(leave_type)
         if remaining is None:
             return f"{emp['full_name']} has no '{leave_type}' leave type on file."
@@ -102,8 +119,10 @@ def list_leave_requests(employee_id: str, status: str = None) -> str:
     pending, approved, or upcoming leave. Optional status filter."""
     reqs = [r for r in REQUESTS if r["employee_id"] == employee_id]
     if status:
+        print(f"Filtering requests for {employee_id} by status '{status}'")
         reqs = [r for r in reqs if r["status"] == status]
     if not reqs:
+        print(f"No leave requests found for {employee_id} with status '{status}'" if status else f"No leave requests found for {employee_id}")
         tail = f" with status '{status}'" if status else ""
         return f"No leave requests found for {employee_id}{tail}."
     lines = [f"{r['id']}: {r['leave_type']} {r['start_date']} to {r['end_date']} ({r['status']})" for r in reqs]
@@ -123,15 +142,19 @@ def submit_leave_request(employee_id: str, leave_type: str, start_date: str, end
     """
     emp = EMPLOYEES.get(employee_id)
     if emp is None:
+        print(f"submit_leave_request: unknown employee_id {employee_id}")
         return f"No employee found with ID {employee_id}."
     bal = BALANCES.get(employee_id, {})
     remaining = bal.get(leave_type)
     if remaining is None:
+        print(f"submit_leave_request: unknown leave_type {leave_type} for employee {employee_id}")
         return f"{emp['full_name']} has no '{leave_type}' leave type on file. Cannot submit."
     if start_date > end_date:
+        print(f"submit_leave_request: invalid date range for employee {employee_id}")
         return f"Start date {start_date} is after end date {end_date} — please double-check the dates."
     requested_days = (date.fromisoformat(end_date) - date.fromisoformat(start_date)).days + 1
     if requested_days > remaining:
+        print(f"submit_leave_request: insufficient balance for employee {employee_id}")
         return (
             f"Cannot submit: {emp['full_name']} requested {requested_days} {leave_type} "
             f"day(s) but only has {remaining} remaining."
@@ -143,7 +166,7 @@ def submit_leave_request(employee_id: str, leave_type: str, start_date: str, end
         "status": "pending",
     }
     REQUESTS.append(new_request)
-    with open(DATA_DIR / "requests.json", "w") as f:
+    with open(DATA_DIR / "data/requests.json", "w") as f:
         json.dump(REQUESTS, f, indent=2)
     return (
         f"Submitted: {new_request['id']} — {requested_days} day(s) of {leave_type} "
@@ -173,6 +196,7 @@ def search_policy(question: str, n_results: int = 3) -> str:
     return "Relevant policy excerpts:\n\n" + "\n\n---\n\n".join(chunks)
 
 
+
 TOOLS = [check_pto_balance, list_leave_requests, submit_leave_request, search_policy]
 TOOLS_BY_NAME = {t.name: t for t in TOOLS}
 model_with_tools = model.bind_tools(TOOLS)
@@ -184,6 +208,18 @@ SYSTEM_PROMPT = (
     "- submit_leave_request to file a NEW request.\n"
     "- search_policy for POLICY questions — accrual rates, carryover limits, "
     "country-specific rules, or any 'what is the policy on...' question.\n\n"
+
+    "CURRENT EXTRACTED DETAILS FROM STATE: \n"
+    "- Employee ID: {emp_id or 'NOT PROVIDED'} \n"
+    "- Leave Type: {l_type or 'NOT PROVIDED'} \n"
+    "- Start Date: {s_date or 'NOT PROVIDED'} \n"
+    "- End Date: {e_date or 'NOT PROVIDED'} \n\n"
+
+    "INSTRUCTIONS: \n"
+    "1. Review the details above.\n"
+    "2. If ANY detail is missing (marked as NOT PROVIDED), ask the user ONLY for the missing detail. DO NOT ask for details that are already provided above!\n"
+    "3. If ALL details (Employee ID, Leave Type, Start Date, End Date) are present above, CALL the submit_pto tool immediately. Do not ask for confirmation or re-ask for details.\n\n"
+    
     "Rule: use search_policy when the question is about RULES; use the other "
     "three when it's about a specific person's data. Keep replies to 1-2 sentences.\n\n"
     "IMPORTANT: Before calling submit_leave_request, always restate the exact "
@@ -199,11 +235,15 @@ MAX_ITERATIONS = 5
 MAX_CONTEXT_MESSAGES = 20
 
 
+
 class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
     iterations: int
     intent: str
-
+    leave_type: Optional[str] 
+    start_date: Optional[str] 
+    end_date: Optional[str] 
+    employee_id: Optional[str] 
 
 def manage_context(messages: list) -> list:
     """Keep the most recent messages to avoid unbounded context growth."""
@@ -212,38 +252,78 @@ def manage_context(messages: list) -> list:
 
 # ---------- Nodes ----------
 def receive_request(state: AgentState) -> dict:
-    return {"iterations": 0}
+    return {"iterations": state.get("iterations", 0)}
 
+class ExtractedDetails(BaseModel):
+    employee_id: Optional[str] = Field(default=None, description="Employee ID e.g. e001")
+    leave_type: Optional[str] = Field(default=None, description="e.g. vacation, sick, annual")
+    start_date: Optional[str] = Field(default=None, description="Start date YYYY-MM-DD")
+    end_date: Optional[str] = Field(default=None, description="End date YYYY-MM-DD")
 
 def classify_intent(state: AgentState) -> dict:
     history = manage_context(state["messages"])
-    response = model.invoke([
-        SystemMessage(content=(
-            "Look at this ENTIRE conversation, not just the last message. "
-            "Reply with EXACTLY one word.\n"
-            "CLEAR - the conversation contains enough detail to act on: a "
-            "balance check, a request-status question, a confirmation "
-            "('yes' / 'confirm' / 'go ahead'), or a leave request where a "
-            "TYPE and DATES have BOTH been given at some point.\n"
-            "AMBIGUOUS - the leave type or the dates are still missing."
-        )),
-        *history,
-    ])
-    intent = "ambiguous" if "AMBIGUOUS" in response.content.upper() else "clear"
-    return {"iterations": 0, "intent": intent}
+    current_details = {
+        "employee_id": state.get("employee_id"),
+        "leave_type": state.get("leave_type"),
+        "start_date": state.get("start_date"),
+        "end_date": state.get("end_date"),
+    }
 
+    # 1. Extract slots from conversation history
+    extractor = model.with_structured_output(ExtractedDetails)
+    extracted = extractor.invoke([
+        SystemMessage(content=f"Extract any PTO request details mentioned in the conversation. Current date: {datetime.now().strftime('%Y-%m-%d')}, so any requests would be after this date. Do not allow requests for past dates."),
+        *history
+    ])
+
+    employee_id = extracted.employee_id if extracted.employee_id else current_details["employee_id"]
+    leave_type = extracted.leave_type if extracted.leave_type else current_details["leave_type"]
+    start_date = extracted.start_date if extracted.start_date else current_details["start_date"]
+    end_date = extracted.end_date if extracted.end_date else current_details["end_date"]
+
+    
+    # 2. Check if we have what we need for a leave request
+    has_dates = bool(start_date and end_date)
+    has_type = bool(leave_type)
+    
+    # If it's a leave request but missing dates or type -> ambiguous
+    if not (has_dates and has_type):
+        intent = "ambiguous"
+    else:
+        intent = "clear"
+    print(f"Current details: {current_details}")
+    print(f"Extracted details: {extracted.dict()}")
+    print(f"Intent determined: {intent}")
+    return {
+        "intent": intent, 
+        "employee_id": employee_id, 
+        "leave_type": leave_type, 
+        "start_date": start_date, 
+        "end_date": end_date
+    }
 
 def ask_clarification(state: AgentState) -> dict:
     history = manage_context(state["messages"])
+    missing_details = []
+    if not state.get("leave_type"):
+        missing_details.append("leave type")
+    if not state.get("start_date"):
+        missing_details.append("start date")
+    if not state.get("end_date"):
+        missing_details.append("end date")
+
     response = model.invoke([
         SystemMessage(content=(
-            "The user's PTO request is still missing a detail (leave type, or "
-            "start/end dates). Ask ONE short, specific question for ONLY "
-            "what's still missing. Do not re-ask for anything already given. "
-            "Do not guess. Do not call any tools."
+            "The user's PTO request is still missing the following details: "
+            f"{', '.join(missing_details)}. Ask ONE short, specific question for ONLY "
+            "what's still missing. If there are multiple details missing, " 
+            "ask all of them as one question per missing detail. Do not "
+            "re-ask for anything already given. Do not guess. Do not call any tools."
         )),
         *history,
     ])
+    # checking if fields get updated
+    print(leave_type := state.get("leave_type"), start_date := state.get("start_date"), end_date := state.get("end_date"))
     return {"messages": [response]}
 
 
@@ -253,6 +333,7 @@ def route_on_intent(state: AgentState) -> str:
 
 def call_model(state: AgentState) -> dict:
     history = manage_context(state["messages"])
+
     response = model_with_tools.invoke([
         SystemMessage(content=SYSTEM_PROMPT),
         *history,
@@ -264,6 +345,7 @@ def execute_tools(state: AgentState) -> dict:
     last = state["messages"][-1]
     tool_msgs = []
     for call in last.tool_calls:
+        print(f"Executing tool: {call['name']} with args {call['args']}")
         fn = TOOLS_BY_NAME[call["name"]]
         try:
             result = fn.invoke(call["args"])
@@ -277,8 +359,13 @@ def should_continue(state: AgentState) -> str:
     if state.get("iterations", 0) >= MAX_ITERATIONS:
         return END
     last = state["messages"][-1]
-    return "tools" if getattr(last, "tool_calls", None) else END
-
+    if getattr(last, "tool_calls", None):
+        return "tools"
+    else:
+        # let the user know that the agent is done and they can ask a new question
+        message  = HumanMessage(content="The agent has completed its response. You can ask a new question or request.")
+        state["messages"].append(message) 
+        return END    
 
 # ---------- Graph ----------
 graph = StateGraph(AgentState)
@@ -298,29 +385,51 @@ graph.add_edge("ask_clarification", END)
 graph.add_conditional_edges("call_model", should_continue, {"tools": "tools", END: END})
 graph.add_edge("tools", "call_model")
 
-app = graph.compile()
+from langgraph.checkpoint.memory import MemorySaver
+
+# Add memory checkpointer
+memory = MemorySaver()
+app = graph.compile(checkpointer=memory)
 
 
 # ---------- Public entry ----------
-def ask(text, history=None):
-    """Send a message to the agent. Returns (final_reply_content, full_message_history)."""
-    history = (history or []) + [HumanMessage(content=text)]
-    result = app.invoke({"messages": history, "iterations": 0, "intent": ""})
+def ask(text, thread_id: str = "default_thread") -> tuple[str, list]:
+    """
+    Send a message to the agent using thread persistence.
+    Returns (final_reply_content, full_message_history).
+    """
+    config = {
+        "configurable": {
+            "thread_id": thread_id  # Tells LangGraph which state/history to load
+        }
+    }
+    
+    # Send ONLY the new message. LangGraph retrieves history & extracted slots from thread memory!
+    result = app.invoke(
+        {"messages": [HumanMessage(content=text)]}, 
+        config=config
+    )
+    
     return result["messages"][-1].content, result["messages"]
+#def ask(text, history=None):
+    # """Send a message to the agent. Returns (final_reply_content, full_message_history)."""
+    # history = (history or []) + [HumanMessage(content=text)]
+    # result = app.invoke({"messages": history, "iterations": 0, "intent": ""})
+    # return result["messages"][-1].content, result["messages"]
 
 
-if __name__ == "__main__":
-    print("PTO agent ready. Type 'quit' to exit.\n")
-    history = []
-    while True:
-        try:
-            text = input("> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            break
-        if text.lower() in ("quit", "exit"):
-            break
-        try:
-            reply, history = ask(text, history)
-            print(f"\n{reply}\n")
-        except Exception as e:
-            print(f"[ERROR] {type(e).__name__}: {e}\n")
+# if __name__ == "__main__":
+#     print("PTO agent ready. Type 'quit' to exit.\n")
+#     history = []
+#     while True:
+#         try:
+#             text = input("> ").strip()
+#         except (EOFError, KeyboardInterrupt):
+#             break
+#         if text.lower() in ("quit", "exit"):
+#             break
+#         try:
+#             reply, history = ask(text, thread_id="interactive_session")
+#             print(f"\n{reply}\n")
+#         except Exception as e:
+#             print(f"[ERROR] {type(e).__name__}: {e}\n")
