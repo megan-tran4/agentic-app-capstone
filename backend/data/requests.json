@@ -21,7 +21,7 @@
     "leave_type": "annual",
     "start_date": "2025-08-03",
     "end_date": "2025-08-07",
-    "status": "pending"
+    "status": "rejected"
   },
   {
     "id": "REQ-46F716",
@@ -29,7 +29,7 @@
     "leave_type": "annual",
     "start_date": "2025-08-03",
     "end_date": "2025-08-03",
-    "status": "pending"
+    "status": "rejected"
   },
   {
     "id": "REQ-73764D",
@@ -37,7 +37,7 @@
     "leave_type": "annual",
     "start_date": "2025-08-03",
     "end_date": "2025-08-03",
-    "status": "pending"
+    "status": "rejected"
   },
   {
     "id": "REQ-A07C78",
@@ -45,7 +45,7 @@
     "leave_type": "annual",
     "start_date": "2026-08-15",
     "end_date": "2026-08-17",
-    "status": "pending"
+    "status": "rejected"
   },
   {
     "id": "REQ-302689",
@@ -53,7 +53,7 @@
     "leave_type": "annual",
     "start_date": "2026-08-15",
     "end_date": "2026-08-17",
-    "status": "pending"
+    "status": "rejected"
   },
   {
     "id": "REQ-DE5662",
@@ -64,11 +64,35 @@
     "status": "pending"
   },
   {
-    "id": "REQ-7464F2",
+    "id": "REQ-5A48C8",
+    "employee_id": "E003",
+    "leave_type": "annual",
+    "start_date": "2026-08-04",
+    "end_date": "2026-08-04",
+    "status": "rejected"
+  },
+  {
+    "id": "REQ-A9821B",
+    "employee_id": "E004",
+    "leave_type": "annual",
+    "start_date": "2026-08-30",
+    "end_date": "2026-08-30",
+    "status": "pending"
+  },
+  {
+    "id": "REQ-689765",
+    "employee_id": "E003",
+    "leave_type": "annual",
+    "start_date": "2026-08-05",
+    "end_date": "2026-08-05",
+    "status": "rejected"
+  },
+  {
+    "id": "REQ-F99145",
     "employee_id": "E002",
     "leave_type": "earned",
-    "start_date": "2026-07-29",
-    "end_date": "2026-07-29",
+    "start_date": "2026-08-04",
+    "end_date": "2026-08-07",
     "status": "pending"
   }
 ]

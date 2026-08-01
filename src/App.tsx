@@ -64,6 +64,7 @@ function App() {
   };
 
   return (
+    <div className="app-container">
       <div className="chat-container">
       {/* Header element */}
       <header className="chat-header">
@@ -98,6 +99,7 @@ function App() {
         <button type="submit">Send</button>
       </form>
       </footer>
+    </div>
     </div>
   )
 }

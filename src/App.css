@@ -111,3 +111,19 @@
   bottom: 0;
   z-index: 1;
 }
+
+.sidebar {
+  width: 200px;
+  padding: 16px;
+  box-sizing: border-box;
+  position: absolute;
+  z-index: 2;
+}
+.app-container {
+  /* have it overlap the chat container */
+  position: relative;
+  display: flex;
+  height: 100dvh;
+  width: 100%;
+  box-sizing: border-box;
+}

@@ -151,6 +151,19 @@ def submit_leave_request(employee_id: str, leave_type: str, start_date: str, end
             f"Cannot submit: {emp['full_name']} requested {requested_days} {leave_type} "
             f"day(s) but only has {remaining} remaining."
         )
+    if end_date < date.today().isoformat():
+        return (
+            f"Cannot submit: {emp['full_name']} requested {leave_type} from {start_date} to {end_date}, "
+            f"which is in the past. Requests must be for future dates."
+        )
+    curr_req = [r for r in REQUESTS if r["employee_id"] == employee_id.upper()]
+    for r in curr_req:
+        if start_date <= r["end_date"] and end_date >= r["start_date"]:
+            return (
+                f"Cannot submit: {emp['full_name']} requested PTO from {start_date} to {end_date}, "
+                f"which conflicts with a current request for PTO from {r['start_date']} to {r['end_date']}. "
+                f"Requests must not conflict with current pending or approved requests."
+            )
     #     curr_req = REQUESTS.get(employee_id, {})
     # for existing_request in curr_req:
     #     if ((start_date >= existing_request.start_date and start_date <= existing_request.end_date) 
@@ -178,6 +191,18 @@ def submit_leave_request(employee_id: str, leave_type: str, start_date: str, end
 
 
 @tool
+def remove_leave_request(request_id: str) -> str:
+    """Remove a leave request by ID. Use for testing or admin purposes."""
+    global REQUESTS
+    for i, r in enumerate(REQUESTS):
+        if r["id"] == request_id:
+            removed = REQUESTS.pop(i)
+            with open(DATA_DIR / "data/requests.json", "w") as f:
+                json.dump(REQUESTS, f, indent=2)
+            return f"Removed request {request_id} for {removed['employee_id']}."
+    return f"No leave request found with ID {request_id}."
+
+@tool
 def search_policy(question: str, n_results: int = 3) -> str:
     """Search the company PTO / annual-leave policy document.
 
@@ -198,19 +223,88 @@ def search_policy(question: str, n_results: int = 3) -> str:
         return "No relevant policy chunks found."
     return "Relevant policy excerpts:\n\n" + "\n\n---\n\n".join(chunks)
 
+@tool 
+def check_employees_pto_balances(employee_id: str) -> str:
+    """Check if an employee has any remaining PTO balance."""
+    emp = EMPLOYEES.get(employee_id)
+    if emp is None:
+        return f"No employee found with ID {employee_id}."
+    employees = [e for e in EMPLOYEES.values() if e["department"] == emp["department"] and e["id"] != employee_id]
+    if emp["occupation"].lower() != "manager":
+        return f"Access denied: {emp['full_name']} is not a manager and cannot view other employees' PTO balances."
+    balances = []
+    for e in employees:
+        bal = BALANCES.get(e["id"], {})
+        if bal:
+            parts = ", ".join(f"{k}: {v}" for k, v in bal.items())
+            balances.append(f"{e['full_name']} ({e['id']}) — {parts}")
+        else:
+            balances.append(f"{e['full_name']} ({e['id']}) — no balance data found.")
+    return f"{len(balances)} employee(s) in {emp['department']}:\n" + "\n".join(balances)
 
-    
+@tool 
+def check_employees_pto_requests(employee_id: str) -> str:
+    """Check if an employee has any pending or approved PTO requests."""
+    emp = EMPLOYEES.get(employee_id)
+    if emp is None:
+        return f"No employee found with ID {employee_id}."
+    employees = [e for e in EMPLOYEES.values() if e["department"] == emp["department"] and e["id"] != employee_id]
+    if emp["occupation"].lower() != "manager":
+        return f"Access denied: {emp['full_name']} is not a manager and cannot view other employees' PTO requests."
+    requests = [r for r in REQUESTS if r["employee_id"] in [e["id"] for e in employees]]
+    if not requests:
+        return f"No pending or approved PTO requests found for employees in {emp['department']}."
+    lines = [f"{r['id']}: {EMPLOYEES[r['employee_id']]['full_name']} ({r['employee_id']}) - {r['leave_type']} {r['start_date']} to {r['end_date']} ({r['status']})" for r in requests]
+    return f"{len(requests)} request(s) for employees in {emp['department']}:\n" + "\n".join(lines)
 
-TOOLS = [check_pto_balance, list_leave_requests, submit_leave_request, search_policy]
+@tool
+def remove_pto_request(employee_id: str, request_id: str) -> str:   
+    """Remove a PTO request by ID. Only the employee who submitted the request can remove it."""
+    emp = EMPLOYEES.get(employee_id)
+    if emp is None:
+        return f"No employee found with ID {employee_id}."
+    req = next((r for r in REQUESTS if r["id"] == request_id), None)
+    if req is None:
+        return f"No leave request found with ID {request_id}."
+    if req["employee_id"] != employee_id:
+        return f"Access denied: {emp['full_name']} cannot remove request {request_id} for another employee."
+    REQUESTS.remove(req)
+    with open(DATA_DIR / "data/requests.json", "w") as f:
+        json.dump(REQUESTS, f, indent=2)
+    return f"Request {request_id} has been removed by {emp['full_name']}."
+
+@tool
+def reject_pto_request(employee_id: str, request_id: str) -> str:
+    """Reject a PTO request by ID. Only a manager can reject another employee's request."""
+    emp = EMPLOYEES.get(employee_id)
+    if emp is None:
+        return f"No employee found with ID {employee_id}."
+    if emp["occupation"].lower() != "manager":
+        return f"Access denied: {emp['full_name']} is not a manager and cannot reject PTO requests."
+    req = next((r for r in REQUESTS if r["id"] == request_id), None)
+    if req is None:
+        return f"No leave request found with ID {request_id}."
+    if req["employee_id"] == employee_id:
+        return f"Access denied: {emp['full_name']} cannot reject their own PTO request {request_id}."
+    req["status"] = "rejected"
+    with open(DATA_DIR / "data/requests.json", "w") as f:
+        json.dump(REQUESTS, f, indent=2)
+    return f"Request {request_id} has been rejected by {emp['full_name']}."
+
+TOOLS = [check_pto_balance, list_leave_requests, submit_leave_request, search_policy, check_employees_pto_balances, check_employees_pto_requests, remove_pto_request, reject_pto_request]
 TOOLS_BY_NAME = {t.name: t for t in TOOLS}
 model_with_tools = model.bind_tools(TOOLS)
 
 SYSTEM_PROMPT = (
-    "You are TimeOffBot, a friendly PTO assistant. You have FOUR tools:\n"
+    "You are TimeOffBot, a friendly PTO assistant. You have EIGHT tools:\n"
     "- check_pto_balance for a specific employee's remaining leave days.\n"
     "- list_leave_requests for someone's pending / approved / upcoming requests.\n"
     "- submit_leave_request to file a NEW request.\n"
     "- search_policy for POLICY questions — accrual rates, carryover limits, "
+    "- check_employees_pto_balances to check other employees' balances (managers only).\n"
+    "- check_employees_pto_requests to check other employees' requests (managers only).\n"
+    "- remove_pto_request to remove a PTO request (employees only).\n"
+    "- reject_pto_request to reject a PTO request (managers only).\n"
     "country-specific rules, or any 'what is the policy on...' question.\n\n"
 
     "CURRENT EXTRACTED DETAILS FROM STATE: \n"
@@ -222,9 +316,13 @@ SYSTEM_PROMPT = (
     "INSTRUCTIONS: \n"
     "1. Review the details above.\n"
     "2. If ANY detail is missing (marked as NOT PROVIDED), ask the user ONLY for the missing detail. DO NOT ask for details that are already provided above!\n"
-    "3. If the user request is to check balance, call check_pto_balance ONLY. Format response as bullet points."
-    "4. If the user request is to see requests, call list_leave_requests ONLY. Format response as bullet points."
-    
+    "3. If the user request is to check balance, call check_pto_balance ONLY. Format response as bullet points.\n"
+    "4. If the user request is to see requests, call list_leave_requests ONLY. Format response as bullet points.\n"
+    "5. If the user request is about their employee's balances, call check_employees_pto_balances ONLY. Format response as bullet points.\n"
+    "6. If the user request is about their employee's requests, call check_employees_pto_requests ONLY. Format response as bullet points.\n"
+    "7. If the user request is to remove a PTO request, call remove_pto_request ONLY. Format response as bullet points.\n"
+    "8. If the user request is to reject a PTO request, call reject_pto_request ONLY. Format response as bullet points.\n"
+    "9. If the user request is to know their pto policy information, and not a general pto policy idea, search for their country specifically."
     "Rule: use search_policy when the question is about RULES; "
     "use the other three when it's about a specific person's data. "
     "Keep replies to 1-2 sentences.\n\n"
@@ -233,7 +331,17 @@ SYSTEM_PROMPT = (
     "and ask the user to confirm. Only call submit_leave_request after the user replies with "
     "something like 'yes', 'confirm', or 'go ahead' — never in the same turn you first propose it."
     "After confirming with the user, let them know if the request was submitted. "
-    "if it was not submitted, let them know what the error was."
+    "if it was not submitted, let them know what the error was.\n\n"
+
+    "IMPORTANT: If the user asks about other employees' balances or requests, check if they are a manager. "
+    "Only managers can see other people's balances or requests Those people can only be in their department though. "
+    "If the user's occupation is not a manager, do not provide other employees' data.\n\n"
+
+    "IMPORTANT: If the user asks to reject a PTO request, check if they are a manager. Only managers can reject other people's requests. "
+    "If the user's occupation is not a manager, do not reject other employees' requests."
+    "If the user asks to remove a PTO request, check if it is their own request. "
+    "Other users, including managers, cannot remove a request for another employee. "
+    "Before removing or rejecting any request, always confirm with the user.\n\n"
 
     "Keep in mind that today's date is " + str({datetime.now().strftime('%Y-%m-%d')}) 
 )
@@ -288,6 +396,10 @@ def classify_intent(state: AgentState) -> dict:
             "If they are asking about their balance, set request=balance_check. "
             "If they are asking about PTO policies, set request=policy_question. "
             "If they are asking about their current requests, set request=list_requests. "
+            "If they are asking about their employee's balances, set request=employee_balances. "
+            "If they are asking about their employee's requests, set request=employee_requests. "
+            "If they are asking to remove a PTO request, set request=remove_request. "
+            "If they are asking to reject a PTO request, set request=reject_request. "
             "Otherwise set request=other. "
             "If request is set to pto_request, extract any PTO request details mentioned in the conversation. "
             "Current date: "
