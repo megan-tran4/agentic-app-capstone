@@ -22,5 +22,53 @@
     "start_date": "2025-08-03",
     "end_date": "2025-08-07",
     "status": "pending"
+  },
+  {
+    "id": "REQ-46F716",
+    "employee_id": "E003",
+    "leave_type": "annual",
+    "start_date": "2025-08-03",
+    "end_date": "2025-08-03",
+    "status": "pending"
+  },
+  {
+    "id": "REQ-73764D",
+    "employee_id": "E003",
+    "leave_type": "annual",
+    "start_date": "2025-08-03",
+    "end_date": "2025-08-03",
+    "status": "pending"
+  },
+  {
+    "id": "REQ-A07C78",
+    "employee_id": "E003",
+    "leave_type": "annual",
+    "start_date": "2026-08-15",
+    "end_date": "2026-08-17",
+    "status": "pending"
+  },
+  {
+    "id": "REQ-302689",
+    "employee_id": "E003",
+    "leave_type": "annual",
+    "start_date": "2026-08-15",
+    "end_date": "2026-08-17",
+    "status": "pending"
+  },
+  {
+    "id": "REQ-DE5662",
+    "employee_id": "E002",
+    "leave_type": "casual_sick",
+    "start_date": "2026-08-03",
+    "end_date": "2026-08-03",
+    "status": "pending"
+  },
+  {
+    "id": "REQ-7464F2",
+    "employee_id": "E002",
+    "leave_type": "earned",
+    "start_date": "2026-07-29",
+    "end_date": "2026-07-29",
+    "status": "pending"
   }
 ]

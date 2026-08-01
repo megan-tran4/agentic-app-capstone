@@ -41,6 +41,22 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         content={"detail": exc.errors()},
     )
 
+@app.exception_handler(Exception)
+async def general_exception_handler(request: Request, exc: Exception):
+    print("\n--------------------------------------------------")
+    print("❌ FASTAPI GENERAL EXCEPTION:")
+    print("Exception:", str(exc))
+    try:
+        body = await request.json()
+        print("Received Payload Body:", body)
+    except Exception:
+        print("Could not parse JSON body")
+    print("--------------------------------------------------\n")
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": str(exc)},
+    )
+
 def ask(text, thread_id: str = "default_thread") -> tuple[str, list]:
     """
     Send a message to the agent using thread persistence.
