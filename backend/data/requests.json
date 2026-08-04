@@ -94,5 +94,13 @@
     "start_date": "2026-08-04",
     "end_date": "2026-08-07",
     "status": "pending"
+  },
+  {
+    "id": "REQ-4A3247",
+    "employee_id": "E001",
+    "leave_type": "annual",
+    "start_date": "2026-08-11",
+    "end_date": "2026-08-15",
+    "status": "pending"
   }
 ]

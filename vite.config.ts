@@ -1,8 +1,8 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
-// https://vite.dev/config/
-export default defineConfig({
+// Use the repo path only for production builds, and the root path for local dev.
+export default defineConfig(({ mode }) => ({
   plugins: [react()],
-  base: "/agentic-app-capstone/"
-})
+  base: mode === 'production' ? '/agentic-app-capstone/' : '/'
+}))

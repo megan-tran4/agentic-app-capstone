@@ -291,6 +291,29 @@ def reject_pto_request(employee_id: str, request_id: str) -> str:
         json.dump(REQUESTS, f, indent=2)
     return f"Request {request_id} has been rejected by {emp['full_name']}."
 
+@tool
+def approve_pto_request(employee_id: str, request_id: str) -> str:
+    """Approve a PTO request by ID. Only a manager can approve another employee's request."""
+    emp = EMPLOYEES.get(employee_id)
+    if emp is None:
+        return f"No employee found with ID {employee_id}."
+    if emp["occupation"].lower() != "manager":
+        return f"Access denied: {emp['full_name']} is not a manager and cannot approve PTO requests."
+    req = next((r for r in REQUESTS if r["id"] == request_id), None)
+    if req is None:
+        return f"No leave request found with ID {request_id}."
+    if req["employee_id"] == employee_id:
+        return f"Access denied: {emp['full_name']} cannot approve their own PTO request {request_id}."
+    req["status"] = "approved"
+    bal = BALANCES.get(req["employee_id"], {})
+    bal[req["leave_type"]] = bal.get(req["leave_type"], 0) - ((date.fromisoformat(req["end_date"]) - date.fromisoformat(req["start_date"])).days + 1)
+    BALANCES[req["employee_id"]] = bal
+    with open(DATA_DIR / "data/balances.json", "w") as f:
+        json.dump([{"employee_id": eid, "leave_type": lt, "remaining_days": days} for eid, b in BALANCES.items() for lt, days in b.items()], f, indent=2)
+    with open(DATA_DIR / "data/requests.json", "w") as f:
+        json.dump(REQUESTS, f, indent=2)
+    return f"Request {request_id} has been approved by {emp['full_name']}."
+
 TOOLS = [check_pto_balance, list_leave_requests, submit_leave_request, search_policy, check_employees_pto_balances, check_employees_pto_requests, remove_pto_request, reject_pto_request]
 TOOLS_BY_NAME = {t.name: t for t in TOOLS}
 model_with_tools = model.bind_tools(TOOLS)
@@ -308,7 +331,6 @@ SYSTEM_PROMPT = (
     "country-specific rules, or any 'what is the policy on...' question.\n\n"
 
     "CURRENT EXTRACTED DETAILS FROM STATE: \n"
-    "- Employee ID: {emp_id or 'NOT PROVIDED'} \n"
     "- Leave Type: {l_type or 'NOT PROVIDED'} \n"
     "- Start Date: {s_date or 'NOT PROVIDED'} \n"
     "- End Date: {e_date or 'NOT PROVIDED'} \n\n"
@@ -360,34 +382,46 @@ class AgentState(TypedDict):
     leave_type: Optional[str] 
     start_date: Optional[str] 
     end_date: Optional[str] 
-    employee_id: Optional[str] 
+    employee_id: str
 
 def manage_context(messages: list) -> list:
     """Keep the most recent messages to avoid unbounded context growth."""
-    return messages[-MAX_CONTEXT_MESSAGES:]
+    filtered = [m for m in messages if not isinstance(m, SystemMessage)]
+    return filtered[-MAX_CONTEXT_MESSAGES:] # used to not be filtered and would just be messages[-MAX_CONTEXT_MESSAGES:] but that would include system messages which we don't want to include in the context for the model
 
 
 # ---------- Nodes ----------
 def receive_request(state: AgentState) -> dict:
-    return {"iterations": state.get("iterations", 0)}
+    return {
+        "iterations": state.get("iterations", 0),
+        "employee_id": state.get("employee_id")
+    }
 
 class ExtractedDetails(BaseModel):
     request: Optional[str] = Field(default=None, description="pto_request, balance_check, list_requests, policy_question")
-    employee_id: Optional[str] = Field(default=None, description="Employee ID e.g. e001")
     leave_type: Optional[str] = Field(default=None, description="e.g. vacation, sick, annual")
     start_date: Optional[str] = Field(default=None, description="Start date YYYY-MM-DD")
     end_date: Optional[str] = Field(default=None, description="End date YYYY-MM-DD")
 
-def classify_intent(state: AgentState) -> dict:
+def classify_intent(state: AgentState, config: RunnableConfig) -> dict:
     history = manage_context(state["messages"])
+
+    employee_id = (
+        state.get("employee_id")
+        or config.get("configurable", {}).get("employee_id")
+        or None
+    )
+    state["employee_id"] = employee_id
+
     current_details = {
         "request": state.get("request"),
-        "employee_id": state.get("employee_id"),
+        "employee_id": employee_id,
         "leave_type": state.get("leave_type"),
         "start_date": state.get("start_date"),
         "end_date": state.get("end_date"),
     }
 
+    
     # 1. Extract slots from conversation history
     extractor = model.with_structured_output(ExtractedDetails)
     extracted = extractor.invoke([
@@ -410,7 +444,6 @@ def classify_intent(state: AgentState) -> dict:
     ])
 
     request = extracted.request if extracted.request else current_details["request"]
-    employee_id = extracted.employee_id.upper() if extracted.employee_id else current_details["employee_id"]
     leave_type = extracted.leave_type if extracted.leave_type else current_details["leave_type"]
     start_date = extracted.start_date if extracted.start_date else current_details["start_date"]
     end_date = extracted.end_date if extracted.end_date else current_details["end_date"]
@@ -432,7 +465,7 @@ def classify_intent(state: AgentState) -> dict:
     return {
         "request": request,
         "intent": intent, 
-        "employee_id": employee_id, 
+        "employee_id": current_details["employee_id"], 
         "leave_type": leave_type, 
         "start_date": start_date, 
         "end_date": end_date,
@@ -450,8 +483,8 @@ def ask_clarification(state: AgentState) -> dict:
         if not state.get("end_date"):
             missing_details.append("end date")
     
-    if not state.get("employee_id"):
-        missing_details.append("employee_id")
+    #if not state.get("employee_id"):
+    #    missing_details.append("employee_id")
     
 
     response = model.invoke([
@@ -477,23 +510,28 @@ def route_on_intent(state: AgentState) -> str:
         return "proceed"
     
 
+from langchain_core.runnables import RunnableConfig
 
-def call_model(state: AgentState) -> dict:
+def call_model(state: AgentState, config: RunnableConfig) -> dict:
     history = manage_context(state["messages"])
+    employee_id = state.get("employee_id") or config.get("configurable", {}).get("employee_id")
 
     response = model_with_tools.invoke([
-        SystemMessage(content=SYSTEM_PROMPT),
+        SystemMessage(content=(SYSTEM_PROMPT + (f"\nCurrent employee ID: {employee_id}" if employee_id else ""))),
         *history,
     ])
     print("call_model")
     return {"messages": [response], "iterations": state.get("iterations", 0) + 1}
 
 
-def execute_tools(state: AgentState) -> dict:
+def execute_tools(state: AgentState, config: RunnableConfig) -> dict:
     last = state["messages"][-1]
     tool_msgs = []
+    employee_id = state.get("employee_id") or config.get("configurable", {}).get("employee_id")
     print("execute_tools")
     for call in last.tool_calls:
+        if "employee_id" in call["args"] or employee_id:
+            call["args"]["employee_id"] = employee_id
         print(f"Executing tool: {call['name']} with args {call['args']}")
         fn = TOOLS_BY_NAME[call["name"]]
         try:
@@ -545,21 +583,30 @@ app = graph.compile(checkpointer=memory)
 
 
 # ---------- Public entry ----------
-def ask(text, thread_id: str = "default_thread") -> tuple[str, list]:
+def ask(text, thread_id: str = "default_thread", employee_id: str | None = None) -> tuple[str, list]:
     """
     Send a message to the agent using thread persistence.
     Returns (final_reply_content, full_message_history).
     """
     config = {
         "configurable": {
-            "thread_id": thread_id  # Tells LangGraph which state/history to load
+            "employee_id": employee_id,
+            "thread_id": thread_id
         }
     }
-    
-    # Send ONLY the new message. LangGraph retrieves history & extracted slots from thread memory!
+
+    messages = []
+    if employee_id:
+        messages.append(
+            SystemMessage(
+                content=f"The current employee ID is {employee_id}. Use this employee ID for PTO balance, request history, and leave request actions unless the user explicitly provides a different employee ID."
+            )
+        )
+    messages.append(HumanMessage(content=text))
+
     result = app.invoke(
-        {"messages": [HumanMessage(content=text)]}, 
+        {"messages": messages, "employee_id": employee_id},
         config=config
     )
-    
+
     return result["messages"][-1].content, result["messages"]
